@@ -2,9 +2,12 @@ import { isActive, KilnError, limits, type FileKind, type FileSummary, type Mode
 import type { StepResult } from "./agent.ts";
 import { collectSearchSources } from "./search.ts";
 import type { ToolFile } from "./tools.ts";
+import type { AcceptancePlan, AcceptanceReport, Observation, VersionComparison } from "./acceptance.ts";
+import { findCsvWorkflow } from "./workflows.ts";
+import type { Workflow, WorkflowSpec } from "./workflow-spec.ts";
 
 type RunRow = {
-  id: string; thread_id: string; request_body: string; prompt: string; attachments: string;
+  id: string; thread_id: string; request_body: string; prompt: string; attachments: string; created: number;
   status: RunStatus; step: number; tool_count: number; attempts: number; transcript: string;
   lease_until: number | null; reply: string | null; error: string | null;
 };
@@ -13,6 +16,9 @@ const summaryFields = "id, name, kind, artifact_id, version";
 const toSummary = ({ id, name, kind, artifact_id, version }: FileRow): FileSummary => ({ id, name, kind, artifactId: artifact_id, version });
 const toFile = (row: FileRow): ToolFile => ({ ...toSummary(row), content: JSON.parse(row.content) });
 const eventStride = 100;
+const runRequest = (row: RunRow) => JSON.parse(row.request_body) as Pick<Submission, "artifactFileId" | "previewDiagnostic" | "workflowId">;
+type WorkflowRow = { id: string; name: string; spec: string };
+const toWorkflow = (row: WorkflowRow): Workflow => ({ id: row.id, name: row.name, spec: JSON.parse(row.spec) as WorkflowSpec });
 
 export class KilnStore {
   constructor(private readonly db: D1Database) {}
@@ -74,6 +80,109 @@ export class KilnStore {
     return toFile(row);
   }
 
+  private async webArtifact(session: string, fileId: string) {
+    const file = await this.getFile(session, fileId);
+    if (!file.artifactId || file.kind !== "web" || typeof file.content === "string") {
+      throw new KilnError("NOT_WEB", "验收只适用于已交付的网页成果。", 404);
+    }
+    return { ...file, artifactId: file.artifactId, content: file.content };
+  }
+
+  private async acceptanceReport(fileId: string): Promise<AcceptanceReport | null> {
+    const row = await this.sql("SELECT plan, observations, checked_at FROM acceptance_reports WHERE file_id = ?", fileId)
+      .first<{ plan: string; observations: string; checked_at: number }>();
+    return row && { plan: JSON.parse(row.plan), observations: JSON.parse(row.observations), checkedAt: row.checked_at };
+  }
+
+  async quality(session: string, fileId: string) {
+    const file = await this.webArtifact(session, fileId);
+    const [plan, report, versions] = await Promise.all([
+      this.sql("SELECT plan FROM acceptance_plans WHERE artifact_id = ?", file.artifactId).first<{ plan: string }>(),
+      this.acceptanceReport(fileId),
+      this.sql(`SELECT ${summaryFields} FROM files WHERE artifact_id = ? AND state = 'published'
+        ORDER BY version DESC LIMIT 30`, file.artifactId).all<FileRow>(),
+    ]);
+    return { plan: plan ? JSON.parse(plan.plan) as AcceptancePlan : null, report, versions: versions.results.map(toSummary) };
+  }
+
+  async saveQuality(session: string, fileId: string, input: { plan: AcceptancePlan; observations: Observation[]; mode: "initialize" | "replace" | "verify" }) {
+    const file = await this.webArtifact(session, fileId);
+    const plan = JSON.stringify(input.plan);
+    const writes = [];
+    if (input.mode !== "verify") writes.push(this.sql(`INSERT INTO acceptance_plans (artifact_id, plan) VALUES (?, ?)
+      ON CONFLICT (artifact_id) ${input.mode === "initialize" ? "DO NOTHING" : "DO UPDATE SET plan = excluded.plan"}`, file.artifactId, plan));
+    writes.push(this.sql(`INSERT INTO acceptance_reports (file_id, plan, observations, checked_at)
+      SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM acceptance_plans WHERE artifact_id = ? AND plan = ?)
+      ON CONFLICT (file_id) DO UPDATE SET plan = excluded.plan, observations = excluded.observations, checked_at = excluded.checked_at`,
+      fileId, plan, JSON.stringify(input.observations), Date.now(), file.artifactId, plan));
+    const result = await this.db.batch(writes);
+    if (!result.at(-1)?.meta.changes) throw new KilnError("PLAN_CHANGED", "验收计划已更新，请重新打开成果再运行。", 409);
+    return this.acceptanceReport(fileId);
+  }
+
+  async compareVersions(session: string, fileId: string, baseId: string): Promise<VersionComparison> {
+    const [file, base] = await Promise.all([this.webArtifact(session, fileId), this.webArtifact(session, baseId)]);
+    if (file.id === base.id || file.artifactId !== base.artifactId) {
+      throw new KilnError("VERSION_MISMATCH", "请选择同一个成果的另一版本。", 400);
+    }
+    const [before, after] = await Promise.all([this.acceptanceReport(base.id), this.acceptanceReport(file.id)]);
+    return { current: file.version, base: base.version, before, after,
+      fields: (["html", "css", "javascript"] as const).map(name => ({ name, before: base.content[name], after: file.content[name] })) };
+  }
+
+  async listWorkflows(session: string) {
+    const rows = await this.sql("SELECT id, name, spec FROM workflows WHERE session_id = ? ORDER BY created DESC LIMIT 20", session).all<WorkflowRow>();
+    return rows.results.map(toWorkflow);
+  }
+
+  async getWorkflow(session: string, id: string) {
+    const row = await this.sql("SELECT id, name, spec FROM workflows WHERE id = ? AND session_id = ?", id, session).first<WorkflowRow>();
+    if (!row) throw new KilnError("NOT_FOUND", "找不到这条工作流。", 404);
+    return toWorkflow(row);
+  }
+
+  async saveWorkflow(session: string, runId: string) {
+    const row = await this.requireRun(session, runId);
+    const spec = row.status === "succeeded" ? findCsvWorkflow(row.transcript) : null;
+    const dashboard = spec && await this.sql("SELECT id FROM files WHERE run_id = ? AND kind = 'web' AND state = 'published'", runId).first();
+    if (!spec || !dashboard) throw new KilnError("WORKFLOW_UNAVAILABLE", "请从已完成 CSV 统计并交付看板的任务保存工作流。");
+    await this.sql(`INSERT OR IGNORE INTO workflows (id, session_id, source_run_id, name, spec, created)
+      SELECT ?, ?, ?, ?, ?, ? WHERE (SELECT count(*) FROM workflows WHERE session_id = ?) < 20`,
+      crypto.randomUUID(), session, runId, row.prompt.slice(0, 36), JSON.stringify(spec), Date.now(), session).run();
+    const workflow = await this.sql("SELECT id, name, spec FROM workflows WHERE session_id = ? AND source_run_id = ?", session, runId).first<WorkflowRow>();
+    if (!workflow) throw new KilnError("WORKFLOW_LIMIT", "这个会话已保存 20 条工作流。", 429);
+    return toWorkflow(workflow);
+  }
+
+  async runWorkflow(session: string, row: RunRow) {
+    const id = runRequest(row).workflowId;
+    return id ? this.getWorkflow(session, id) : null;
+  }
+
+  async restoreFile(session: string, fileId: string): Promise<FileSummary> {
+    const source = await this.sql(`SELECT f.id, f.thread_id, f.artifact_id FROM files f JOIN threads t ON f.thread_id = t.id
+      WHERE f.id = ? AND t.session_id = ? AND f.state = 'published' AND f.artifact_id IS NOT NULL`,
+      fileId, session).first<{ id: string; thread_id: string; artifact_id: string }>();
+    if (!source) throw new KilnError("NOT_FOUND", "找不到可以恢复的成果版本。", 404);
+    const row = await this.sql(`INSERT INTO files (id, thread_id, artifact_id, parent_id, version, kind, name, content, state, created)
+      SELECT ?, f.thread_id, f.artifact_id, f.id, current.version + 1, f.kind, f.name, f.content, 'published', ?
+      FROM files f JOIN files current ON current.id = (SELECT g.id FROM files g WHERE g.thread_id = f.thread_id
+        AND g.artifact_id = f.artifact_id AND g.state = 'published' ORDER BY g.version DESC LIMIT 1)
+      WHERE f.id = ? AND (current.name <> f.name OR current.content <> f.content)
+        AND NOT EXISTS (SELECT r.id FROM runs r WHERE r.thread_id = f.thread_id AND r.status IN ('pending', 'running'))
+      RETURNING ${summaryFields}`, crypto.randomUUID(), Date.now(), source.id).first<FileRow>();
+    if (row) return toSummary(row);
+    if (await this.sql("SELECT id FROM runs WHERE thread_id = ? AND status IN ('pending', 'running')", source.thread_id).first()) {
+      throw new KilnError("RUN_ACTIVE", "请等待当前任务完成，再恢复成果版本。", 409);
+    }
+    const latest = await this.sql(`SELECT ${summaryFields} FROM files current WHERE current.id = (SELECT id FROM files
+      WHERE thread_id = ? AND artifact_id = ? AND state = 'published' ORDER BY version DESC LIMIT 1)
+      AND EXISTS (SELECT 1 FROM files original WHERE original.id = ? AND original.name = current.name
+        AND original.content = current.content)`, source.thread_id, source.artifact_id, source.id).first<FileRow>();
+    if (!latest) throw new KilnError("RESTORE_CONFLICT", "成果在恢复期间发生变化，请重新打开并重试。", 409);
+    return toSummary(latest);
+  }
+
   private async filesByIds(thread: string, ids: string[]) {
     if (!ids.length) return [];
     const rows = await this.sql(
@@ -88,7 +197,20 @@ export class KilnStore {
     await this.requireThread(session, thread);
     let prompt = input.text;
     let attachments = [...new Set(input.attachmentIds)];
-    const body = JSON.stringify({ text: prompt, attachmentIds: attachments, retryOf: input.retryOf ?? null });
+    const original = input.retryOf ? await this.requireRun(session, input.retryOf) : null;
+    if (original && (original.thread_id !== thread || original.status !== "failed")) {
+      throw new KilnError("INVALID_RETRY", "只能重试此对话中失败的任务。");
+    }
+    const originalRequest = original && runRequest(original);
+    const inherited = originalRequest?.artifactFileId;
+    if (inherited && input.artifactFileId && inherited !== input.artifactFileId) {
+      throw new KilnError("INVALID_RETRY", "重试必须沿用原任务中的所选成果。");
+    }
+    const artifactFileId = inherited || input.artifactFileId;
+    const previewDiagnostic = originalRequest ? originalRequest.previewDiagnostic : input.previewDiagnostic;
+    const workflowId = originalRequest ? originalRequest.workflowId : input.workflowId;
+    const body = JSON.stringify({ text: prompt, attachmentIds: attachments, retryOf: input.retryOf ?? null,
+      ...(artifactFileId && { artifactFileId }), ...(previewDiagnostic && { previewDiagnostic }), ...(workflowId && { workflowId }) });
     const lookup = () => this.sql("SELECT id, request_body FROM runs WHERE thread_id = ? AND request_id = ?", thread, input.requestId)
       .first<Pick<RunRow, "id" | "request_body">>();
     const verifyExisting = (existing: Pick<RunRow, "id" | "request_body">) => {
@@ -97,14 +219,20 @@ export class KilnStore {
     };
     const existing = await lookup();
     if (existing) return verifyExisting(existing);
-    if (input.retryOf) {
-      const original = await this.requireRun(session, input.retryOf);
-      if (original.thread_id !== thread || original.status !== "failed") throw new KilnError("INVALID_RETRY", "只能重试此对话中失败的任务。");
+    if (original) {
       prompt = original.prompt;
       attachments = JSON.parse(original.attachments);
     }
-    if ((await this.filesByIds(thread, attachments)).length !== attachments.length) {
+    const selected = await this.filesByIds(thread, attachments);
+    if (selected.length !== attachments.length) {
       throw new KilnError("FILE_NOT_FOUND", "有附件不属于此对话。", 404);
+    }
+    if (workflowId) {
+      await this.getWorkflow(session, workflowId);
+      if (selected.length !== 1 || selected[0].kind !== "csv") throw new KilnError("WORKFLOW_INPUT", "请选择一份用于工作流的 CSV。");
+    }
+    if (artifactFileId && !await this.artifactFile(thread, artifactFileId)) {
+      throw new KilnError("FILE_NOT_FOUND", "所选成果不属于此对话。", 404);
     }
     const id = crypto.randomUUID();
     const now = Date.now();
@@ -134,16 +262,21 @@ export class KilnStore {
       this.sql(`SELECT ${summaryFields} FROM files WHERE run_id = ? AND state = 'published' ORDER BY created, name`, row.id).all<FileRow>(),
       this.sql("SELECT seq, kind, message FROM events WHERE run_id = ? AND seq > ? ORDER BY seq", row.id, after).all<RunEvent>(),
     ]);
-    return { id: row.id, status: row.status, step: row.step, prompt: row.prompt, attachments: attachmentSummaries,
+    return { id: row.id, status: row.status, step: row.step, startedAt: row.created, prompt: row.prompt, attachments: attachmentSummaries,
       reply: row.reply, error: row.error, files: files.results.map(toSummary), events: events.results,
-      sources: collectSearchSources(JSON.parse(row.transcript) as ModelMessage[]) };
+      canSaveWorkflow: row.status === "succeeded" && files.results.some(file => file.kind === "web") && Boolean(findCsvWorkflow(row.transcript)),
+      sources: collectSearchSources(JSON.parse(row.transcript) as ModelMessage[]), artifactFileId: runRequest(row).artifactFileId };
   }
 
   async threadView(session: string, id: string): Promise<ThreadView> {
     const thread = await this.requireThread(session, id);
-    const runs = await this.sql(`SELECT * FROM (SELECT * FROM runs WHERE thread_id = ? ORDER BY created DESC, id DESC LIMIT 35)
-      ORDER BY created, id`, id).all<RunRow>();
-    return { ...thread, runs: await Promise.all(runs.results.map(row => this.getRunView(row))) };
+    const [runs, restored] = await Promise.all([
+      this.sql(`SELECT * FROM (SELECT * FROM runs WHERE thread_id = ? ORDER BY created DESC, id DESC LIMIT 35)
+        ORDER BY created, id`, id).all<RunRow>(),
+      this.sql(`SELECT ${summaryFields} FROM files WHERE thread_id = ? AND run_id IS NULL AND state = 'published'
+        ORDER BY created DESC, version DESC LIMIT 35`, id).all<FileRow>(),
+    ]);
+    return { ...thread, runs: await Promise.all(runs.results.map(row => this.getRunView(row))), restoredFiles: restored.results.map(toSummary) };
   }
 
   async claim(row: RunRow, expected: number) {
@@ -156,7 +289,18 @@ export class KilnStore {
     return result ? { token, attempt: result.attempts } : null;
   }
 
-  async context(row: RunRow): Promise<ModelMessage[]> {
+  private async artifactFile(thread: string, id: string) {
+    const file = await this.sql(`SELECT ${summaryFields} FROM files WHERE thread_id = ? AND id = ?
+      AND artifact_id IS NOT NULL AND state = 'published'`, thread, id).first<FileRow>();
+    return file ? toSummary(file) : null;
+  }
+
+  async repairTarget(row: RunRow) {
+    const selected = runRequest(row).artifactFileId;
+    return selected ? this.artifactFile(row.thread_id, selected) : null;
+  }
+
+  async context(row: RunRow, selectedArtifact?: FileSummary | null): Promise<ModelMessage[]> {
     const recent = await this.sql(`SELECT id, prompt, reply, attachments FROM runs
       WHERE thread_id = ? AND id <> ? AND status IN ('succeeded', 'needs_input')
       ORDER BY created DESC LIMIT 6`, row.thread_id, row.id).all<Pick<RunRow, "id" | "prompt" | "reply" | "attachments">>();
@@ -168,6 +312,7 @@ export class KilnStore {
     const saved = await this.sql(`SELECT ${summaryFields} FROM files f WHERE f.thread_id = ? AND f.state = 'published'
       AND f.version = (SELECT max(g.version) FROM files g WHERE g.artifact_id = f.artifact_id AND g.state = 'published')
       ORDER BY f.created DESC LIMIT 15`, row.thread_id).all<FileRow>();
+    const acceptanceFeedback = selectedArtifact && await this.acceptanceReport(selectedArtifact.id);
     const history: ModelMessage[] = recent.results.reverse().flatMap(item => [
       { role: "user" as const, content: item.prompt.slice(0, 2_000) },
       { role: "assistant" as const, content: item.reply?.slice(0, 2_000) ?? "" },
@@ -177,6 +322,9 @@ export class KilnStore {
       selectedAttachmentIds: JSON.parse(row.attachments),
       availableAttachments: attached,
       existingArtifacts: saved.results.map(toSummary),
+      ...(selectedArtifact && { selectedArtifact }),
+      previewDiagnostic: runRequest(row).previewDiagnostic,
+      ...(acceptanceFeedback && { acceptanceFeedback }),
     }) });
     return history.concat(JSON.parse(row.transcript) as ModelMessage[]);
   }
@@ -199,6 +347,13 @@ export class KilnStore {
   async release(row: RunRow, token: string) {
     await this.sql(`UPDATE runs SET status = 'pending', lease_token = NULL, lease_until = NULL
       WHERE id = ? AND step = ? AND status = 'running' AND lease_token = ?`, row.id, row.step, token).run();
+  }
+
+  async draftSummaries(row: RunRow) {
+    const files = await this.sql(`SELECT ${summaryFields} FROM files f WHERE f.run_id = ? AND f.state = 'draft'
+      AND f.version = (SELECT max(g.version) FROM files g WHERE g.run_id = f.run_id AND g.artifact_id = f.artifact_id)
+      ORDER BY f.created, f.name`, row.id).all<FileRow>();
+    return files.results.map(toSummary);
   }
 
   async finish(row: RunRow, token: string, step: StepResult) {

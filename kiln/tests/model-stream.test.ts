@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { readModelStream } from "../lib/kiln/model.ts";
+import { deepSeek, readModelStream } from "../lib/kiln/model.ts";
 
 function stream(text: string) {
   const bytes = new TextEncoder().encode(text);
@@ -42,5 +42,23 @@ test("reassembles interleaved tool calls without displaying their arguments", as
 });
 
 test("rejects an interrupted provider stream", async () => {
-  await assert.rejects(readModelStream(stream(chunk({ content: "部分回复" })), () => {}), { code: "MODEL_RESPONSE" });
+  await assert.rejects(readModelStream(stream(chunk({ content: "部分回复" })), () => {}), { code: "MODEL_STREAM_INTERRUPTED" });
+});
+
+test("accepts an explicitly finished response without its optional trailing sentinel", async () => {
+  const answer = await readModelStream(stream(chunk({ content: "完整回复" }) + chunk({}, "stop")), () => {});
+  assert.equal(answer.content, "完整回复");
+});
+
+test("does not accept truncated output in either streaming or JSON compatibility mode", async t => {
+  await assert.rejects(readModelStream(stream(chunk({ content: "部分代码" }) + chunk({}, "length")), () => {}), { code: "MODEL_OUTPUT_LIMIT" });
+  t.mock.method(globalThis, "fetch", async () => Response.json({
+    choices: [{ finish_reason: "length", message: { content: "部分代码" } }],
+  }));
+  await assert.rejects(deepSeek("test")([], [], new AbortController().signal), { code: "MODEL_OUTPUT_LIMIT" });
+});
+
+test("maps a connection failure before response headers to a recoverable model error", async t => {
+  t.mock.method(globalThis, "fetch", async () => { throw new TypeError("connection reset"); });
+  await assert.rejects(deepSeek("test")([], [], new AbortController().signal), { code: "MODEL_UNAVAILABLE" });
 });

@@ -1,39 +1,28 @@
 "use client";
 
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import Link from "next/link";
+import { useEffect, useLayoutEffect, useRef, useState, type ComponentPropsWithoutRef, type FormEvent } from "react";
 import { usePathname, useRouter } from "next/navigation";
-import { ArrowDown, ArrowLeft, BarChart3, Code2, Download, FileText, History, LayoutTemplate, Paperclip, Plus, Search, X } from "lucide-react";
+import { ArrowDown, ArrowLeft, BarChart3, FileText, History, LayoutTemplate, Paperclip, Plus, Search, Workflow as WorkflowIcon, X } from "lucide-react";
 import { examples } from "../lib/kiln/examples";
-import { isActive, limits, type FileContent, type FileSummary, type RunStreamEvent, type RunView, type ThreadView } from "../lib/kiln/contracts";
-import { previewDocument } from "../lib/kiln/preview";
+import { isActive, limits, type FileSummary, type RunStreamEvent, type RunView, type ThreadView } from "../lib/kiln/contracts";
 import { createReplyPresentation } from "../lib/kiln/reply-presentation";
 import { readSse } from "../lib/kiln/sse";
+import { describeWorkflow, type Workflow } from "../lib/kiln/workflow-spec";
+import { FilePreview, type OpenFile } from "./file-preview";
+import { api, post, request, RequestError } from "./kiln-api";
 import { Markdown } from "./markdown";
 
-type OpenFile = FileSummary & { content: FileContent };
 type ThreadItem = { id: string; title: string };
 type DisplayRun = Omit<RunView, "attachments"> & { attachments: Pick<FileSummary, "id" | "name">[] };
 
-class RequestError extends Error {
-  constructor(public code: string, message: string) { super(message); }
-}
-
-async function request(path: string, init?: RequestInit): Promise<Response> {
-  const response = await fetch(`/api/${path}`, init);
-  if (!response.ok) {
-    const body = await response.json().catch(() => ({})) as { code?: string; message?: string };
-    throw new RequestError(body.code ?? "REQUEST_FAILED", body.message ?? "请求失败，请稍后重试。");
-  }
-  return response;
-}
-
-async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  return (await request(path, init)).json() as Promise<T>;
-}
-
-function post(body?: object): RequestInit {
-  return { method: "POST", headers: { "Content-Type": "application/json" }, ...(body && { body: JSON.stringify(body) }) };
+function WorkspaceLink({ href, onClick, ...props }: ComponentPropsWithoutRef<"a"> & { href: string }) {
+  const router = useRouter();
+  return <a {...props} href={href} onClick={event => {
+    onClick?.(event);
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    router.push(href);
+  }} />;
 }
 
 async function advanceRun(id: string, step: number, signal: AbortSignal, onText: (delta: string) => void): Promise<RunView> {
@@ -44,24 +33,29 @@ async function advanceRun(id: string, step: number, signal: AbortSignal, onText:
   if (!response.headers.get("content-type")?.includes("text/event-stream")) return response.json();
   if (response.body) {
     for await (const frame of readSse(response.body)) {
-      const event = JSON.parse(frame) as RunStreamEvent;
+      let event: RunStreamEvent;
+      try { event = JSON.parse(frame) as RunStreamEvent; }
+      catch { throw new RequestError("STREAM_DISCONNECTED", "任务连接中断，正在检查保存进度。"); }
       if (event.type === "text") onText(event.delta);
       if (event.type === "snapshot") return event.run;
       if (event.type === "error") throw new RequestError(event.code, event.message);
     }
   }
-  throw new RequestError("STEP_RETRY", "连接中断，请继续执行。");
+  throw new RequestError("STREAM_DISCONNECTED", "任务连接中断，正在检查保存进度。");
 }
 
 function filename(value: File, index: number) {
   return `${value.name}-${value.size}-${index}`;
 }
 
-function Composer({ prompt, setPrompt, attachments, setAttachments, busy, onSubmit, followup }: {
+function validCsv(files: File[]) { return files.length === 1 && /\.csv$/i.test(files[0].name); }
+
+function Composer({ prompt, setPrompt, attachments, setAttachments, busy, onSubmit, followup, workflow }: {
   prompt: string; setPrompt: (value: string) => void; attachments: File[]; setAttachments: (files: File[]) => void;
-  busy: boolean; onSubmit: (event: FormEvent<HTMLFormElement>) => void; followup: boolean;
+  busy: boolean; onSubmit: (event: FormEvent<HTMLFormElement>) => void; followup: boolean; workflow: boolean;
 }) {
   const picker = useRef<HTMLInputElement>(null);
+  const canSend = !busy && !!prompt.trim() && (!workflow || validCsv(attachments));
   return (
     <form className={`composer${followup ? " composer-followup" : ""}`} aria-label="交办任务" onSubmit={onSubmit}>
       <textarea
@@ -75,7 +69,7 @@ function Composer({ prompt, setPrompt, attachments, setAttachments, busy, onSubm
         onKeyDown={event => {
           if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
             event.preventDefault();
-            if (!busy && prompt.trim()) event.currentTarget.form?.requestSubmit();
+            if (canSend) event.currentTarget.form?.requestSubmit();
           }
         }}
       />
@@ -90,70 +84,46 @@ function Composer({ prompt, setPrompt, attachments, setAttachments, busy, onSubm
         ))}
       </div>}
       <div className="composer-actions">
-        <input ref={picker} type="file" accept=".txt,.md,.csv" multiple hidden onChange={event => {
+        <input ref={picker} type="file" accept={workflow ? ".csv" : ".txt,.md,.csv"} multiple={!workflow} hidden onChange={event => {
           const selected = Array.from(event.target.files ?? []);
-          setAttachments([...attachments, ...selected].slice(0, limits.attachments));
+          setAttachments(workflow ? selected.slice(0, 1) : [...attachments, ...selected].slice(0, limits.attachments));
           event.target.value = "";
         }} />
         <button className="button-quiet" type="button" onClick={() => picker.current?.click()} disabled={busy || attachments.length >= limits.attachments}>
-          <Paperclip size={16} aria-hidden="true" /> 添加附件
+          <Paperclip size={16} aria-hidden="true" /> {workflow ? "添加 CSV" : "添加附件"}
         </button>
-        <button type="submit" className="button-main" disabled={busy || !prompt.trim()}>
-          {busy ? "任务处理中" : followup ? "发送" : "开始任务"}
+        <button type="submit" className="button-main" disabled={!canSend}>
+          {busy ? "任务处理中" : workflow ? "运行工作流" : followup ? "发送" : "开始任务"}
         </button>
       </div>
     </form>
   );
 }
 
-function FilePreview({ file, close }: { file: OpenFile; close: () => void }) {
-  const web = typeof file.content !== "string";
-  const [code, setCode] = useState(false);
-  const [report, setReport] = useState<{ state: "loading" | "loaded" | "error"; message?: string }>({ state: "loading" });
-  const frame = useRef<HTMLIFrameElement>(null);
-  const srcDoc = useMemo(() => typeof file.content === "string" ? undefined : previewDocument(file.content, crypto.randomUUID()), [file]);
+function RunProgress({ startedAt, outputting, paused }: { startedAt: number; outputting: boolean; paused: boolean }) {
+  const [now, setNow] = useState(Date.now);
   useEffect(() => {
-    if (!web || code) return;
-    const receive = (event: MessageEvent) => {
-      if (event.source !== frame.current?.contentWindow || event.data?.type !== "kiln-preview") return;
-      if (event.data.state === "error") setReport({ state: "error", message: String(event.data.message).slice(0, 300) });
-      else if (event.data.state === "loaded") setReport(previous => previous.state === "error" ? previous : { state: "loaded" });
-    };
-    window.addEventListener("message", receive);
-    return () => window.removeEventListener("message", receive);
-  }, [web, code]);
-  return (
-    <aside className="preview" aria-label="成果预览">
-      <div className="preview-head">
-        <div><h2>{file.name}</h2><small>第 {file.version} 版</small></div>
-        <div className="preview-actions">
-          {web && <button type="button" className="button-quiet" aria-pressed={code} onClick={() => {
-            setReport({ state: "loading" });
-            setCode(!code);
-          }}><Code2 size={16} aria-hidden="true" />{code ? "预览" : "源码"}</button>}
-          <a className="button-quiet" href={`/api/files/${file.id}?download=1`} download><Download size={16} aria-hidden="true" />下载</a>
-          <button type="button" className="button-quiet icon-button" onClick={close} aria-label="关闭预览"><X size={18} /></button>
-        </div>
-      </div>
-      {web && !code ? <>
-        <p className={`preview-state preview-state-${report.state}`} role="status">
-          {report.state === "loading" ? "正在加载预览…" : report.state === "loaded" ? "网页已加载，可以在下方操作。" : `网页运行错误：${report.message ?? "未知原因"}`}
-        </p>
-        <iframe ref={frame} title={`预览 ${file.name}`} sandbox="allow-scripts" referrerPolicy="no-referrer" srcDoc={srcDoc} />
-      </> : file.kind === "markdown" && typeof file.content === "string" ?
-        <div className="preview-markdown"><Markdown content={file.content} /></div> :
-        <pre className="preview-text">{typeof file.content === "string" ? file.content : [
-        "HTML", file.content.html, "CSS", file.content.css, "JavaScript", file.content.javascript,
-      ].join("\n\n")}</pre>}
-    </aside>
-  );
+    if (paused) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, [paused]);
+  const seconds = Math.max(0, Math.floor((now - startedAt) / 1_000));
+  const time = seconds < 60 ? `${seconds} 秒` : `${Math.floor(seconds / 60)} 分 ${String(seconds % 60).padStart(2, "0")} 秒`;
+  return <div className={`run-progress${paused ? " run-progress-paused" : ""}`}>
+    <h3 aria-live="polite" aria-atomic="true"><span className="run-progress-dot" aria-hidden="true" />
+      {paused ? "等待继续" : outputting ? "正在输出" : "正在思考"}
+    </h3>
+    <span className="run-progress-time" role="timer">已用时 <time dateTime={`PT${seconds}S`}>{time}</time></span>
+  </div>;
 }
 
-function ConversationRun({ run, liveText, openFile, retry, busy }: {
-  run: DisplayRun; liveText?: string; openFile: (file: FileSummary) => void; retry: () => void; busy: boolean;
+function ConversationRun({ run, liveText, openFile, retry, busy, paused }: {
+  run: DisplayRun; liveText?: string; openFile: (file: FileSummary) => void; retry: () => void; busy: boolean; paused: boolean;
 }) {
   const active = isActive(run.status);
   const reply = run.reply || liveText;
+  const [workflowStatus, setWorkflowStatus] = useState("");
+  const [savingWorkflow, setSavingWorkflow] = useState(false);
   return (
     <article className="turn">
       <div className="user-message">
@@ -162,11 +132,11 @@ function ConversationRun({ run, liveText, openFile, retry, busy }: {
       </div>
       <div className="agent-message">
         <h2 className="agent-name"><span className="mark mini" aria-hidden="true" /> Kiln</h2>
+        {active && <RunProgress startedAt={run.startedAt} outputting={!!reply?.trim()} paused={paused} />}
         {run.events.length > 0 && <details className="trace">
           <summary>{`执行记录 · ${run.events.filter(event => event.kind.startsWith("tool.")).length} 项操作`}</summary>
           <ul>{run.events.map(event => <li key={event.seq} className={event.kind.endsWith("failed") ? "trace-error" : ""}>{event.message}</li>)}</ul>
         </details>}
-        {active && !reply && <p className="running" role="status">正在处理任务…</p>}
         {reply && <Markdown content={reply} sources={run.sources} />}
         {!active && run.sources.length > 0 && <section className="web-sources" aria-label="搜索来源">
           <h3>搜索来源</h3>
@@ -187,6 +157,15 @@ function ConversationRun({ run, liveText, openFile, retry, busy }: {
             </button>
           ))}
         </div>}
+        {run.canSaveWorkflow && <div className="workflow-save">
+          <button className="button-quiet" type="button" disabled={savingWorkflow || workflowStatus === "已保存"} onClick={async () => {
+            setSavingWorkflow(true);
+            try { await api<Workflow>(`runs/${run.id}/workflows`, post()); setWorkflowStatus("已保存"); }
+            catch (error) { setWorkflowStatus(error instanceof Error ? error.message : "无法保存工作流。"); }
+            finally { setSavingWorkflow(false); }
+          }}><WorkflowIcon size={16} aria-hidden="true" />保存为 CSV 工作流</button>
+          {workflowStatus && <span role="status">{workflowStatus}</span>}
+        </div>}
       </div>
     </article>
   );
@@ -201,6 +180,8 @@ export function Workspace() {
   const readyRoute = useRef<string | undefined>(undefined);
   const navigation = useRef(0);
   const [history, setHistory] = useState<ThreadItem[] | null>(null);
+  const [workflows, setWorkflows] = useState<Workflow[] | null>(null);
+  const [workflow, setWorkflow] = useState<Workflow | null>(null);
   const [prompt, setPrompt] = useState("");
   const [attachments, setAttachments] = useState<File[]>([]);
   const [submission, setSubmission] = useState(false);
@@ -209,6 +190,8 @@ export function Workspace() {
   const [loadingThread, setLoadingThread] = useState(!!threadId);
   const [error, setError] = useState("");
   const [file, setFile] = useState<OpenFile | null>(null);
+  const [repair, setRepair] = useState<{ file: FileSummary; diagnostic?: string } | null>(null);
+  const [restoring, setRestoring] = useState(false);
   const [paused, setPaused] = useState(false);
   const submitLock = useRef(false);
   const requestId = useRef<{ signature: string; id: string; ids: string[] } | null>(null);
@@ -234,12 +217,16 @@ export function Workspace() {
     scrollOnSend.current = false;
     setThread(null);
     setHistory(null);
+    setWorkflows(null);
+    setWorkflow(null);
     setPrompt("");
     setAttachments([]);
     setPendingTurn(null);
     setLive(null);
     setSubmission(false);
     setFile(null);
+    setRepair(null);
+    setRestoring(false);
     setError("");
     setPaused(false);
     setLoadingThread(!!threadId);
@@ -284,23 +271,34 @@ export function Workspace() {
     let timer: ReturnType<typeof setTimeout>;
     let failures = 0;
     const presentation = createReplyPresentation(text => setLive({ id: activeId, text }));
+    const acceptView = (view: RunView) => {
+      presentation.finish(view.reply ?? "", () => {
+        setLive(null);
+        setThread(previous => previous && { ...previous, runs: previous.runs.map(run => run.id === view.id ? view : run) });
+        failures = 0;
+        if (isActive(view.status) && view.step === activeStep) timer = setTimeout(runStep, 1_250);
+      });
+    };
     const runStep = async () => {
       try {
         const view = await advanceRun(activeId, activeStep, controller.signal, delta => {
           if (!controller.signal.aborted) presentation.append(delta);
         });
         if (controller.signal.aborted) return;
-        presentation.finish(view.reply ?? "", () => {
-          setLive(null);
-          setThread(previous => previous && { ...previous, runs: previous.runs.map(run => run.id === view.id ? view : run) });
-          failures = 0;
-          if (isActive(view.status) && view.step === activeStep) timer = setTimeout(runStep, 1_250);
-        });
+        acceptView(view);
       } catch (error) {
         if (controller.signal.aborted) return;
         presentation.reset();
         setLive(null);
-        if (error instanceof RequestError && error.code === "STEP_RETRY" && failures++ < 1) {
+        const canRecover = error instanceof TypeError || error instanceof SyntaxError || error instanceof RequestError
+          && (error.code === "STEP_RETRY" || error.code === "STREAM_DISCONNECTED");
+        if (canRecover && failures++ < 1) {
+          const saved = await api<RunView>(`runs/${activeId}`, { signal: controller.signal }).catch(() => null);
+          if (controller.signal.aborted) return;
+          if (saved && (!isActive(saved.status) || saved.step !== activeStep)) {
+            acceptView(saved);
+            return;
+          }
           timer = setTimeout(runStep, 950);
           return;
         }
@@ -316,16 +314,20 @@ export function Workspace() {
     };
   }, [activeId, activeStep, paused]);
 
-  async function send(retry?: Pick<RunView, "id" | "prompt">) {
-    if (submitLock.current || active || (!retry && !prompt.trim())) return;
+  async function send(retry?: Pick<RunView, "id" | "prompt" | "artifactFileId">) {
+    if (submitLock.current || active || restoring || (!retry && !prompt.trim())) return;
+    if (!retry && workflow && !validCsv(attachments)) { setError("请选择一份 CSV 以重跑工作流。"); return; }
     const revision = navigation.current;
     const here = () => navigation.current === revision;
     const text = retry?.prompt ?? prompt.trim();
+    const artifactFileId = retry ? retry.artifactFileId : repair?.file.id;
+    const previewDiagnostic = retry ? undefined : repair?.diagnostic;
+    const workflowId = retry ? undefined : workflow?.id;
     submitLock.current = true;
     scrollOnSend.current = true;
     setSubmission(true);
     if (!retry) setPendingTurn({
-      id: "unsent", status: "pending", step: 0, prompt: text,
+      id: "unsent", status: "pending", step: 0, startedAt: Date.now(), prompt: text,
       attachments: attachments.map((item, index) => ({ id: filename(item, index), name: item.name })),
       files: [], events: [], sources: [], reply: null, error: null,
     });
@@ -338,7 +340,7 @@ export function Workspace() {
         if (!here()) return;
         currentThread.current = id;
       }
-      const signature = JSON.stringify([text, retry?.id, attachments.map(file => [file.name, file.size, file.lastModified])]);
+      const signature = JSON.stringify([text, retry?.id, artifactFileId, previewDiagnostic, workflowId, attachments.map(file => [file.name, file.size, file.lastModified])]);
       if (requestId.current?.signature !== signature) {
         requestId.current = { signature, id: crypto.randomUUID(), ids: [] };
       }
@@ -354,13 +356,16 @@ export function Workspace() {
       }
       await api<{ runId: string }>(`threads/${id}/runs`, post({
         requestId: attempt.id, text, attachmentIds: retry ? [] : attempt.ids, ...(retry && { retryOf: retry.id }),
+        ...(artifactFileId && { artifactFileId }),
+        ...(previewDiagnostic && { previewDiagnostic }),
+        ...(workflowId && { workflowId }),
       }));
       if (!here()) return;
       const updated = await api<ThreadView>(`threads/${id}`);
       if (!here()) return;
       setThread(updated);
       requestId.current = null;
-      if (!retry) { setPrompt(""); setAttachments([]); }
+      if (!retry) { setPrompt(""); setAttachments([]); setRepair(null); setWorkflow(null); }
       setHistory(null);
       if (!threadId) {
         readyRoute.current = id;
@@ -394,14 +399,50 @@ export function Workspace() {
     }
   }
 
-  const busy = submission || !!active;
+  async function restoreFile(previous: OpenFile) {
+    if (restoring || submission || active || !thread) return;
+    const revision = navigation.current;
+    const previewRequest = fileRequest.current;
+    setRestoring(true);
+    setError("");
+    try {
+      const restored = await api<FileSummary>(`files/${previous.id}/restore`, post());
+      const updated = await api<ThreadView>(`threads/${thread.id}`);
+      if (navigation.current !== revision) return;
+      setThread(updated);
+      if (fileRequest.current === previewRequest) await openFile(restored);
+    } catch (error) {
+      if (navigation.current === revision) setError(error instanceof Error ? error.message : "无法恢复成果版本。");
+    } finally {
+      if (navigation.current === revision) setRestoring(false);
+    }
+  }
+
+  function prepareRepair(selected: OpenFile, issue: string) {
+    const diagnostic = issue.trim().slice(0, 400) || undefined;
+    setWorkflow(null);
+    setRepair({ file: selected, diagnostic });
+    setPrompt(current => current || `请修复所选成果中的实际交互问题。${diagnostic ? "" : "\n\n复现步骤："}`);
+    requestAnimationFrame(() => document.getElementById("task-prompt")?.focus());
+  }
+
+  const busy = submission || !!active || restoring;
   const runs = [...(thread?.runs ?? []), ...(pendingTurn ? [pendingTurn] : [])];
-  const composer = <Composer prompt={prompt} setPrompt={setPrompt} attachments={attachments} setAttachments={setAttachments}
-    busy={busy} followup={inConversation} onSubmit={event => { event.preventDefault(); void send(); }} />;
+  const restorations = thread?.restoredFiles ?? [];
+  const hasNewerVersion = file && file.artifactId && [...restorations, ...runs.flatMap(run => run.files)]
+    .some(other => other.artifactId === file.artifactId && other.version > file.version);
+  const composer = <>
+    {workflow && <div className="repair-target workflow-target">
+      <span>{describeWorkflow(workflow.spec)}<small>添加一份具备这些列的 CSV</small></span>
+      <button type="button" className="button-quiet icon-button" aria-label="取消工作流" onClick={() => { setWorkflow(null); setPrompt(""); }} disabled={busy}><X size={16} /></button>
+    </div>}
+    <Composer prompt={prompt} setPrompt={setPrompt} attachments={attachments} setAttachments={setAttachments}
+      busy={busy} workflow={!!workflow} followup={inConversation} onSubmit={event => { event.preventDefault(); void send(); }} />
+  </>;
   return (
     <div className="workspace">
       <header className="topbar">
-        <Link className="brand" href="/" aria-label="Kiln 首页"><span className="mark" aria-hidden="true" />Kiln</Link>
+        <WorkspaceLink className="brand" href="/" aria-label="Kiln 首页"><span className="mark" aria-hidden="true" />Kiln</WorkspaceLink>
         <nav aria-label="主导航">
           {!inConversation && !loadingThread && <a className="button-quiet" href="#examples">任务示例</a>}
           <button className="button-quiet" type="button" aria-expanded={history !== null} onClick={async () => {
@@ -409,29 +450,54 @@ export function Workspace() {
             try { setHistory(await api<ThreadItem[]>("threads")); }
             catch (error) { setError(error instanceof Error ? error.message : "无法加载历史对话。"); }
           }}><History size={16} />对话记录</button>
-          {threadId && <Link href="/" className="button-quiet"><Plus size={16} />新任务</Link>}
+          <button className="button-quiet" type="button" aria-expanded={workflows !== null} onClick={async () => {
+            if (workflows) { setWorkflows(null); return; }
+            try { setWorkflows(await api<Workflow[]>("workflows")); }
+            catch (error) { setError(error instanceof Error ? error.message : "无法加载工作流。"); }
+          }}><WorkflowIcon size={16} />工作流</button>
+          {threadId && <WorkspaceLink href="/" className="button-quiet"><Plus size={16} />新任务</WorkspaceLink>}
         </nav>
       </header>
       {history !== null && <section className="history" aria-label="历史对话">
         <h2>对话记录</h2>
-        {history.length ? <ul>{history.map(item => <li key={item.id}><Link href={`/chat/${item.id}`} onClick={() => setHistory(null)}>{item.title}</Link></li>)}</ul> : <p>还没有对话。</p>}
+        {history.length ? <ul>{history.map(item => <li key={item.id}><WorkspaceLink href={`/chat/${item.id}`} onClick={() => setHistory(null)}>{item.title}</WorkspaceLink></li>)}</ul> : <p>还没有对话。</p>}
+      </section>}
+      {workflows !== null && <section className="history workflow-library" aria-label="已保存的工作流">
+        <h2>CSV 工作流</h2>
+        {workflows.length ? <ul>{workflows.map(item => <li key={item.id}><button className="example" type="button" disabled={busy} onClick={() => {
+          setWorkflow(item); setRepair(null); setAttachments([]); setPrompt(`复跑 CSV 工作流「${item.name}」`); setWorkflows(null);
+          document.getElementById("task-prompt")?.focus();
+        }}><WorkflowIcon size={17} aria-hidden="true" /><span><strong>{item.name}</strong><small>{describeWorkflow(item.spec)}</small></span></button></li>)}</ul>
+          : <p>完成一个 CSV 看板任务后，可以把统计参数保存到这里。</p>}
       </section>}
       {loadingThread ? <main className="loading" role="status">正在找回对话…</main> : inConversation ? (
         <main className={file ? "task-layout with-preview" : "task-layout"}>
           <section ref={threadSection} className="thread" aria-label="任务对话">
             <h1>{thread?.title || "新任务"}</h1>
-            {runs.map(run => <ConversationRun key={run.id} run={run} busy={busy} liveText={live?.id === run.id ? live.text : undefined}
+            {runs.map(run => <ConversationRun key={run.id} run={run} busy={busy} paused={paused && run.id === activeId} liveText={live?.id === run.id ? live.text : undefined}
               openFile={summary => void openFile(summary)} retry={() => void send(run)} />)}
+            {restorations.length > 0 && <section className="restored-results" aria-label="已恢复的成果版本">
+              <h2>版本恢复</h2>
+              <div className="result-files">{restorations.map(result => <button className="file-card" key={result.id} type="button" onClick={() => void openFile(result)}>
+                <History size={18} aria-hidden="true" /><span><strong>{result.name}</strong><small>第 {result.version} 版</small></span>
+              </button>)}</div>
+            </section>}
             {error && <div className="notice" role="alert">{error}{paused && active && <button className="button-quiet" type="button"
               onClick={() => { setError(""); setPaused(false); }}>继续执行</button>}</div>}
             <div className="thread-composer">
               {showJump && <button type="button" className="jump-latest" onClick={() => {
                 window.scrollTo({ top: window.scrollY + (threadSection.current?.getBoundingClientRect().bottom ?? 0) - window.innerHeight + 10 });
               }}><ArrowDown size={16} aria-hidden="true" /> 回到最新</button>}
+              {repair && <div className="repair-target">
+                <span>修改 {repair.file.name} · 第 {repair.file.version} 版{repair.diagnostic && " · 已附运行诊断"}</span>
+                <button type="button" className="button-quiet icon-button" aria-label="取消关联成果" onClick={() => setRepair(null)} disabled={busy}><X size={16} /></button>
+              </div>}
               {composer}
             </div>
           </section>
-          {file && <FilePreview key={file.id} file={file} close={() => { fileRequest.current++; setFile(null); }} />}
+          {file && <FilePreview key={file.id} file={file} close={() => { fileRequest.current++; setFile(null); }}
+            busy={busy} restore={hasNewerVersion ? () => void restoreFile(file) : undefined}
+            requestRepair={file.kind === "web" && file.artifactId ? issue => prepareRepair(file, issue) : undefined} />}
         </main>
       ) : (
         <main>
@@ -441,7 +507,7 @@ export function Workspace() {
               <p>联网查资料、分析文件，或把想法做成可运行的网页。</p>
             </div>
             {composer}
-            {error && <p className="notice" role="alert">{error} {threadId && <Link href="/"><ArrowLeft size={14} />返回首页</Link>}</p>}
+            {error && <p className="notice" role="alert">{error} {threadId && <WorkspaceLink href="/"><ArrowLeft size={14} />返回首页</WorkspaceLink>}</p>}
             <p className="hero-note">无需注册，直接开始</p>
           </section>
           <section id="examples" className="examples" aria-labelledby="example-heading">
@@ -450,6 +516,7 @@ export function Workspace() {
               {examples.map(example => {
                 const Icon = { web: Search, notes: FileText, sales: BarChart3, app: LayoutTemplate }[example.id];
                 return <button key={example.id} type="button" className="example" onClick={() => {
+                  setWorkflow(null);
                   setPrompt(example.prompt);
                   setAttachments("attachment" in example ? [new File([example.attachment.content], example.attachment.name, { type: "text/plain" })] : []);
                   document.getElementById("task-prompt")?.focus();

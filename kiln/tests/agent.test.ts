@@ -5,7 +5,7 @@ import { analyzeCsv } from "../lib/kiln/csv.ts";
 import { limits, type Model, type ModelMessage } from "../lib/kiln/contracts.ts";
 import { previewDocument } from "../lib/kiln/preview.ts";
 import { collectSearchSources, deepSeekSearch } from "../lib/kiln/search.ts";
-import type { ToolStore } from "../lib/kiln/tools.ts";
+import { executeTool, type ToolStore } from "../lib/kiln/tools.ts";
 
 const empty: ToolStore = { read: async () => null, latest: async () => null };
 const signal = new AbortController().signal;
@@ -56,6 +56,23 @@ test("validation prevents invalid JS drafts and preserves a revision's artifact 
   assert.equal(fixed.drafts[0].artifactId, artifactId);
   assert.equal(fixed.drafts[0].version, 2);
   assert.equal(fixed.drafts[0].parentId, original.id);
+});
+
+test("reads a section via artifact ID and updates only the requested fields", async () => {
+  const artifactId = crypto.randomUUID();
+  const source = { html: "<h1>请操作</h1>", css: "h1{color:blue}", javascript: "document.body.dataset.ready = 'yes';" };
+  const file = { id: crypto.randomUUID(), name: "示例.html", artifactId, version: 1, kind: "web" as const, content: source };
+  const store: ToolStore = { read: async id => id === file.id ? file : null, latest: async id => id === artifactId ? file : null };
+  const read = await modelTool("read", "read_file", { fileId: artifactId, section: "css", length: 20_000 })([], [], signal);
+  assert.equal((await executeTool(read.tool_calls![0], store, 0)).output.content, source.css);
+  const style = await modelTool("style", "update_artifact", { artifactId, css: "h1{color:cyan}" })([], [], signal);
+  const result = await executeTool(style.tool_calls![0], store, 0);
+  assert.deepEqual(result.draft?.content, { ...source, css: "h1{color:cyan}" });
+  assert.equal(result.draft?.version, 2);
+  const wrong = await executeStep({ model: modelTool("wrong", "update_artifact", { artifactId, css: "changed" }),
+    messages: [], store, toolCount: 0, step: 0, signal, targetArtifactId: crypto.randomUUID() });
+  assert.equal(wrong.events[0].kind, "tool.failed");
+  assert.equal(wrong.drafts.length, 0);
 });
 
 test("pure replies, clarification, and budget limits are separate terminal states", async () => {

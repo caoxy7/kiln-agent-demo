@@ -8,6 +8,13 @@
       "when": 1796572179410,
       "tag": "0000_regular_johnny_storm",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "6",
+      "when": 1796643039396,
+      "tag": "0001_artifact_workbench",
+      "breakpoints": true
     }
   ]
 }

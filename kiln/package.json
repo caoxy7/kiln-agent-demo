@@ -13,7 +13,9 @@
     "db:generate": "drizzle-kit generate",
     "typecheck": "tsc --noEmit",
     "test": "node --disable-warning=ExperimentalWarning --experimental-transform-types --test tests/*.test.ts",
-    "test:api": "node tests/smoke.mjs"
+    "test:api": "node tests/smoke.mjs",
+    "test:browser": "node --disable-warning=ExperimentalWarning --experimental-transform-types tests/preview-browser.mjs",
+    "test:workbench": "node tests/workbench-browser.mjs"
   },
   "dependencies": {
     "@base-ui/react": "^1.7.0",
@@ -60,6 +62,7 @@
     "eslint": "9.39.4",
     "eslint-config-next": "16.3.4",
     "json-rpc-2.0": "1.7.1",
+    "playwright": "1.62.1",
     "raw-body": "3.0.2",
     "react-server-dom-webpack": "19.2.6",
     "tailwindcss": "4.2.1",

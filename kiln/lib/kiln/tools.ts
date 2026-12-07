@@ -6,10 +6,12 @@ import type { SearchEvidence } from "./search.ts";
 
 const uuid = z.string().uuid();
 const readInput = z.object({
-  fileId: uuid,
+  fileId: uuid.optional(),
+  artifactId: uuid.optional(),
+  section: z.enum(["html", "css", "javascript"]).optional(),
   offset: z.number().int().min(0).max(limits.artifact).optional(),
-  length: z.number().int().min(1).max(12_000).optional(),
-}).strict();
+  length: z.number().int().min(1).max(limits.artifact).optional(),
+}).strict().refine(input => Boolean(input.fileId) !== Boolean(input.artifactId));
 const csvInput = z.object({
   fileId: uuid,
   operation: z.enum(["count", "sum", "avg"]),
@@ -21,6 +23,10 @@ const writeInput = z.discriminatedUnion("kind", [
     html: z.string().min(1), css: z.string(), javascript: z.string() }).strict(),
   z.object({ name: z.string().min(1).max(100), artifactId: uuid.optional(), kind: z.enum(["markdown", "csv"]), text: z.string().min(1) }).strict(),
 ]);
+const updateInput = z.object({
+  artifactId: uuid, name: z.string().min(1).max(100).optional(),
+  html: z.string().min(1).optional(), css: z.string().optional(), javascript: z.string().optional(), text: z.string().min(1).optional(),
+}).strict().refine(input => [input.name, input.html, input.css, input.javascript, input.text].some(value => value !== undefined));
 const askInput = z.object({ question: z.string().trim().min(1).max(500) }).strict();
 const webInput = z.object({ query: z.string().trim().min(1).refine(value => Array.from(value).length <= 128) }).strict();
 
@@ -31,14 +37,16 @@ function definition(name: string, description: string, properties: Record<string
 }
 
 export const toolDefinitions = [
-  definition("read_file", "读取对话中的附件或已有成果。CSV 默认返回表头、行数、样例。网页返回源代码，可分段读取。",
-    { fileId: string, offset: { type: "integer" }, length: { type: "integer" } }, ["fileId"]),
+  definition("read_file", "读取附件或成果。fileId 指定确切文件版本，artifactId 指定成果的最新版，两者填一个。网页可用 section 只读 html、css 或 javascript。查看 nextOffset 判断是否有后续内容。",
+    { fileId: string, artifactId: string, section: { type: "string", enum: ["html", "css", "javascript"] }, offset: { type: "integer" }, length: { type: "integer" } }, []),
   definition("analyze_csv", "使用 CSV 的真实列名分组统计。求和、平均值需要 column。groupBy 为 null 时计算总计。",
     { fileId: string, groupBy: nullableString, column: nullableString, operation: { enum: ["count", "sum", "avg"], type: "string" } },
     ["fileId", "groupBy", "column", "operation"]),
-  definition("write_artifact", "交付新的文件或更新已有成果。web 需要 html、css、javascript 三个字段。markdown 和 csv 需要 text。更新时填写已有成果的 artifactId。一次调用只写一个文件。",
+  definition("write_artifact", "交付新的文件。web 需要 html、css、javascript 三个字段；markdown 和 csv 需要 text。修改已有成果优先用 update_artifact。",
     { name: string, artifactId: string, kind: { type: "string", enum: ["web", "markdown", "csv"] }, html: string, css: string, javascript: string, text: string },
     ["kind", "name"]),
+  definition("update_artifact", "给已有成果保存新版本。artifactId 填成果编号，只传要修改的字段，未传字段沿用。纯样式任务只传 css。",
+    { artifactId: string, name: string, html: string, css: string, javascript: string, text: string }, ["artifactId"]),
   definition("ask_user", "只有缺失信息会改变结果且无法从附件确认时才调用。单独调用，结束本轮并向用户提出一个明确问题。",
     { question: string }, ["question"]),
 ];
@@ -73,22 +81,55 @@ async function requireFile(store: ToolStore, id: string) {
   return file;
 }
 
+async function requireArtifact(store: ToolStore, id: string) {
+  const latest = await store.latest(id);
+  if (latest) return latest;
+  const file = await store.read(id);
+  const fromFile = file?.artifactId ? await store.latest(file.artifactId) : null;
+  if (!fromFile) throw new KilnError("FILE_NOT_FOUND", "找不到此对话中的成果，请使用已有成果的 artifactId。");
+  return fromFile;
+}
+
+function saveDraft(name: string, kind: Exclude<FileKind, "text">, content: FileContent, previous: FileSummary | null): ToolResult {
+  if (new TextEncoder().encode(JSON.stringify(content)).length > limits.artifact) {
+    throw new KilnError("ARTIFACT_TOO_LARGE", "生成文件超过 128 KB，请简化内容。");
+  }
+  if (typeof content !== "string") {
+    try {
+      parse(content.javascript, { ecmaVersion: "latest", sourceType: "script" });
+    } catch (error) {
+      throw new KilnError("INVALID_JAVASCRIPT", `网页 JavaScript 语法有误：${(error as Error).message}`);
+    }
+  } else if (kind === "csv") {
+    parseCsv(content);
+  }
+  const id = crypto.randomUUID();
+  const artifactId = previous?.artifactId ?? crypto.randomUUID();
+  const version = (previous?.version ?? 0) + 1;
+  return { draft: { id, name, kind, artifactId, version, parentId: previous?.id ?? null, content },
+    output: { id, artifactId, name, version, validated: true },
+    summary: `已校验 ${name}，保存为第 ${version} 版草稿。` };
+}
+
 export async function executeTool(call: ToolCall, store: ToolStore, otherCalls: number): Promise<ToolResult> {
   const args: unknown = JSON.parse(call.function.arguments);
   switch (call.function.name) {
     case "read_file": {
       const input = readInput.parse(args);
-      const file = await requireFile(store, input.fileId);
+      const fileId = input.fileId ?? (await requireArtifact(store, input.artifactId!)).id;
+      // Older transcripts and models sometimes use an artifact ID as the file ID.
+      const file = await store.read(fileId) ?? await requireFile(store, (await requireArtifact(store, fileId)).id);
       const { content, ...summary } = file;
+      if (input.section && typeof content === "string") throw new KilnError("NOT_WEB", "只有网页成果可以按 HTML、CSS 或 JavaScript 分段读取。");
       if (file.kind === "csv" && typeof content === "string" && input.offset === undefined) {
         const { headers, rows } = parseCsv(content);
         return { output: { ...summary, headers, rowCount: rows.length, sample: rows.slice(0, 3).map(row => row.map(value => value.slice(0, 80))) },
           summary: `读取 ${file.name}，识别到 ${headers.length} 列和 ${rows.length} 行。` };
       }
-      const value = typeof content === "string" ? content : JSON.stringify(content);
+      const value = typeof content === "string" ? content : input.section ? content[input.section] : JSON.stringify(content);
       const offset = input.offset ?? 0;
-      const end = Math.min(offset + (input.length ?? 9_000), value.length);
-      return { output: { ...summary, content: value.slice(offset, end), offset, nextOffset: end < value.length ? end : null },
+      const end = Math.min(offset + Math.min(input.length ?? 9_000, 12_000), value.length);
+      return { output: { ...summary, content: value.slice(offset, end), offset, nextOffset: end < value.length ? end : null, ...(input.section && { section: input.section }) },
         summary: `读取 ${file.name}。` };
     }
     case "analyze_csv": {
@@ -101,29 +142,34 @@ export async function executeTool(call: ToolCall, store: ToolStore, otherCalls: 
     }
     case "write_artifact": {
       const input = writeInput.parse(args);
-      const previous = input.artifactId ? await store.latest(input.artifactId) : null;
-      if (input.artifactId && !previous) throw new KilnError("FILE_NOT_FOUND", "找不到需要修改的成果。");
+      const previous = input.artifactId ? await requireArtifact(store, input.artifactId) : null;
       if (previous && previous.kind !== input.kind) throw new KilnError("ARTIFACT_TYPE", "修改成果时请保留其文件类型。");
       const name = nameWithExtension(input.name, input.kind);
       const content = input.kind === "web" ? { html: input.html, css: input.css, javascript: input.javascript } : input.text;
-      if (new TextEncoder().encode(JSON.stringify(content)).length > limits.artifact) {
-        throw new KilnError("ARTIFACT_TOO_LARGE", "生成文件超过 128 KB，请简化内容。");
-      }
-      if (typeof content !== "string") {
-        try {
-          parse(content.javascript, { ecmaVersion: "latest", sourceType: "script" });
-        } catch (error) {
-          throw new KilnError("INVALID_JAVASCRIPT", `网页 JavaScript 语法有误：${(error as Error).message}`);
+      return saveDraft(name, input.kind, content, previous);
+    }
+    case "update_artifact": {
+      const input = updateInput.parse(args);
+      const previous = await requireFile(store, (await requireArtifact(store, input.artifactId)).id);
+      const { kind } = previous;
+      if (kind === "text") throw new KilnError("ARTIFACT_TYPE", "附件不能作为成果修改。");
+      const name = input.name ? nameWithExtension(input.name, kind) : previous.name;
+      let content: FileContent;
+      if (typeof previous.content === "string") {
+        if ([input.html, input.css, input.javascript].some(value => value !== undefined)) {
+          throw new KilnError("ARTIFACT_TYPE", "文本成果只能更改 text 和 name。");
         }
-      } else if (input.kind === "csv") {
-        parseCsv(content);
+        content = input.text ?? previous.content;
+      } else {
+        if (input.text !== undefined) throw new KilnError("ARTIFACT_TYPE", "网页成果请按 html、css、javascript 字段更新。");
+        content = { html: input.html ?? previous.content.html, css: input.css ?? previous.content.css,
+          javascript: input.javascript ?? previous.content.javascript };
       }
-      const id = crypto.randomUUID();
-      const artifactId = input.artifactId ?? crypto.randomUUID();
-      const version = (previous?.version ?? 0) + 1;
-      return { draft: { id, name, kind: input.kind, artifactId, version, parentId: previous?.id ?? null, content },
-        output: { id, artifactId, name, version, validated: true },
-        summary: `已校验 ${name}，保存为第 ${version} 版草稿。` };
+      if (name === previous.name && JSON.stringify(content) === JSON.stringify(previous.content)) {
+        return { output: { id: previous.id, artifactId: previous.artifactId, name, version: previous.version, changed: false },
+          summary: `${name} 的内容没有变化，当前仍为第 ${previous.version} 版。` };
+      }
+      return saveDraft(name, kind, content, previous);
     }
     case "ask_user": {
       if (otherCalls) throw new KilnError("CLARIFICATION_CONFLICT", "请单独调用 ask_user。");

@@ -1,12 +1,14 @@
 import { env } from "cloudflare:workers";
 import { z } from "zod";
 import { executeStep, systemPrompt, type StepResult } from "../../../lib/kiln/agent";
+import { qualitySubmissionSchema } from "../../../lib/kiln/acceptance";
 import { KilnError, isActive, limits, submitSchema, type RunStreamEvent, type RunView } from "../../../lib/kiln/contracts";
 import { fixtureModel } from "../../../lib/kiln/fixture-model";
 import { deepSeek } from "../../../lib/kiln/model";
 import { previewDocument } from "../../../lib/kiln/preview";
 import { deepSeekSearch } from "../../../lib/kiln/search";
 import { KilnStore } from "../../../lib/kiln/store";
+import { executeCsvWorkflow } from "../../../lib/kiln/workflows";
 
 export const dynamic = "force-dynamic";
 const cookieName = "kiln_session";
@@ -81,8 +83,8 @@ async function boundedBody(request: Request, maxSize: number, message: string) {
   return output.subarray(0, length);
 }
 
-async function readJson(request: Request) {
-  const body = await boundedBody(request, 20_000, "任务文本超过允许的大小。");
+async function readJson(request: Request, size = 20_000, message = "任务文本超过允许的大小。") {
+  const body = await boundedBody(request, size, message);
   return JSON.parse(new TextDecoder().decode(body)) as unknown;
 }
 
@@ -148,33 +150,57 @@ function streamStep(perform: (onText: (delta: string) => void) => Promise<RunVie
   } });
 }
 
+const providerInterruption = new Set(["MODEL_OUTPUT_LIMIT", "MODEL_STREAM_INTERRUPTED", "MODEL_RESPONSE", "MODEL_UNAVAILABLE", "EMPTY_MODEL_RESPONSE"]);
+
 async function advance(request: Request, store: KilnStore, session: string, id: string) {
   const { step } = advanceSchema.parse(await readJson(request));
   const row = await store.requireRun(session, id);
   if (!isActive(row.status) || row.step !== step) return json(await store.getRunView(row));
-  const model = modelFor(request);
+  const workflow = await store.runWorkflow(session, row);
+  const model = workflow ? undefined : modelFor(request);
   const claim = await store.claim(row, step);
   if (!claim) return json(await store.getRunView(await store.requireRun(session, id)));
   const perform = async (onText?: (delta: string) => void) => {
     let result: StepResult;
+    if (workflow) {
+      try {
+        const [csvId] = JSON.parse(row.attachments) as string[];
+        result = await executeCsvWorkflow(workflow, csvId, store.toolStore(row));
+      } catch (error) {
+        if (!(error instanceof KilnError)) throw error;
+        result = { status: "failed", messages: [], drafts: [], events: [], toolCount: 0, error: error.message };
+      }
+      await store.finish(row, claim.token, result);
+      return store.getRunView(await store.requireRun(session, id));
+    }
     try {
       if (claim.attempt > 2) throw new KilnError("STEP_EXHAUSTED", "这个步骤的重试额度已用完，请重新发起任务。", 502);
-      const context = await store.context(row);
+      const target = await store.repairTarget(row);
+      const context = await store.context(row, target);
+      const retryHint = claim.attempt > 1 ? "\n上次未能完成该步骤。优先使用局部修改工具，只提交必要字段。已有成功工具结果时，按结果简要总结。" : "";
       result = await executeStep({
-        model, onText, messages: [{ role: "system", content: systemPrompt }, ...context],
+        model: model!, onText: claim.attempt === 1 ? onText : undefined, messages: [{ role: "system", content: systemPrompt + retryHint }, ...context],
         store: store.toolStore(row), toolCount: row.tool_count, step, signal: AbortSignal.timeout(limits.modelTimeout),
         webSearch: env.DEEPSEEK_API_KEY ? deepSeekSearch(env.DEEPSEEK_API_KEY) : undefined,
+        targetArtifactId: target?.artifactId ?? undefined,
+        hasDraft: Boolean(target && (await store.draftSummaries(row)).some(file => file.artifactId === target.artifactId)),
       });
     } catch (error) {
+      const timedOut = error instanceof DOMException && error.name === "TimeoutError";
       const publicMessage = error instanceof KilnError ? error.message
-        : error instanceof DOMException && error.name === "TimeoutError" ? "模型响应超时，可以重试。"
+        : timedOut ? "模型响应超时，可以重试。"
         : "任务暂时无法继续，可以重试。";
-      const terminal = error instanceof KilnError && ["MODEL_CONFIGURATION", "STEP_EXHAUSTED"].includes(error.code);
+      const terminal = error instanceof KilnError && ["MODEL_CONFIGURATION", "MODEL_CONTENT_FILTER", "STEP_EXHAUSTED"].includes(error.code);
       if (!terminal && claim.attempt === 1) {
         await store.release(row, claim.token);
         throw new KilnError("STEP_RETRY", publicMessage, 503);
       }
-      result = { status: "failed", messages: [], drafts: [], events: [], toolCount: row.tool_count, error: publicMessage };
+      const drafts = timedOut || error instanceof KilnError && providerInterruption.has(error.code) ? await store.draftSummaries(row) : [];
+      result = drafts.length ? {
+        status: "succeeded", messages: [], drafts: [], toolCount: row.tool_count,
+        reply: `已保存经过服务端校验的成果。模型未能生成最终说明，请打开成果预览并验证实际交互。\n\n${drafts.map(file => `- ${file.name}（第 ${file.version} 版）`).join("\n")}`,
+        events: [{ kind: "run.recovered", message: publicMessage }],
+      } : { status: "failed", messages: [], drafts: [], events: [], toolCount: row.tool_count, error: publicMessage };
     }
     await store.finish(row, claim.token, result);
     return store.getRunView(await store.requireRun(session, id));
@@ -193,6 +219,10 @@ async function dispatch(request: Request, paths: string[]) {
     const session = await findSession(request, store);
     return json(session ? await store.listThreads(session) : []);
   }
+  if (group === "workflows" && request.method === "GET" && paths.length === 1) {
+    const session = await findSession(request, store);
+    return json(session ? await store.listWorkflows(session) : []);
+  }
   const session = await requireSession(request, store);
   const id = uuid.parse(rawId);
   if (group === "threads" && request.method === "GET" && paths.length === 2) return json(await store.threadView(session, id));
@@ -202,11 +232,13 @@ async function dispatch(request: Request, paths: string[]) {
       return upload(request, store, id);
     }
     if (resource === "runs") {
-      modelFor(request);
-      return json({ runId: await store.createRun(session, id, submitSchema.parse(await readJson(request))) }, 202);
+      const input = submitSchema.parse(await readJson(request));
+      if (!input.workflowId && !input.retryOf) modelFor(request);
+      return json({ runId: await store.createRun(session, id, input) }, 202);
     }
   }
   if (group === "runs" && request.method === "POST" && resource === "advance" && paths.length === 3) return advance(request, store, session, id);
+  if (group === "runs" && request.method === "POST" && resource === "workflows" && paths.length === 3) return json(await store.saveWorkflow(session, id));
   if (group === "runs" && request.method === "GET" && paths.length === 2) {
     const after = z.coerce.number().int().min(0).max(100_000).parse(new URL(request.url).searchParams.get("after") ?? 0);
     return json(await store.getRunView(await store.requireRun(session, id), after));
@@ -221,6 +253,16 @@ async function dispatch(request: Request, paths: string[]) {
       "X-Content-Type-Options": "nosniff",
       "Cache-Control": "no-store",
     } });
+  }
+  if (group === "files" && request.method === "POST" && resource === "restore" && paths.length === 3) {
+    return json(await store.restoreFile(session, id));
+  }
+  if (group === "files" && resource === "quality" && paths.length === 3) {
+    if (request.method === "GET") return json(await store.quality(session, id));
+    return json(await store.saveQuality(session, id, qualitySubmissionSchema.parse(await readJson(request, 64_000, "验收记录超过允许的大小。"))));
+  }
+  if (group === "files" && request.method === "GET" && resource === "compare" && paths.length === 3) {
+    return json(await store.compareVersions(session, id, uuid.parse(new URL(request.url).searchParams.get("base"))));
   }
   throw new KilnError("NOT_FOUND", "找不到此接口。", 404);
 }

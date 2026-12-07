@@ -19,7 +19,10 @@ export const submitSchema = z.object({
   text: z.string().trim().min(1).max(limits.prompt),
   attachmentIds: z.array(z.string().uuid()).max(limits.attachments).default([]),
   retryOf: z.string().uuid().optional(),
-}).strict();
+  artifactFileId: z.string().uuid().optional(),
+  previewDiagnostic: z.string().trim().min(1).max(400).optional(),
+  workflowId: z.string().uuid().optional(),
+}).strict().refine(input => (!input.previewDiagnostic || Boolean(input.artifactFileId)) && !(input.workflowId && input.artifactFileId));
 
 export type Submission = z.infer<typeof submitSchema>;
 export type FileKind = "text" | "markdown" | "csv" | "web";
@@ -39,6 +42,7 @@ export type RunView = {
   id: string;
   status: RunStatus;
   step: number;
+  startedAt: number;
   prompt: string;
   attachments: FileSummary[];
   reply: string | null;
@@ -46,8 +50,10 @@ export type RunView = {
   files: FileSummary[];
   events: RunEvent[];
   sources: SearchSource[];
+  artifactFileId?: string;
+  canSaveWorkflow?: boolean;
 };
-export type ThreadView = { id: string; title: string; runs: RunView[] };
+export type ThreadView = { id: string; title: string; runs: RunView[]; restoredFiles: FileSummary[] };
 export type RunStreamEvent =
   | { type: "text"; delta: string }
   | { type: "snapshot"; run: RunView }

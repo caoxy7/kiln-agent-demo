@@ -47,11 +47,19 @@ const [left, right] = await Promise.all([
 assert.ok([left.data.status, right.data.status].every(status => ["pending", "running"].includes(status)));
 const reopened = await request(`/api/threads/${thread}`);
 assert.equal(reopened.data.runs[0].step, 1);
+const startedAt = reopened.data.runs[0].startedAt;
+assert.ok(Number.isSafeInteger(startedAt) && startedAt > 0 && startedAt <= Date.now());
 const outcome = await complete(created.data.runId, reopened.data.runs[0].step);
+assert.equal(outcome.startedAt, startedAt);
 assert.equal(outcome.events.filter(event => event.kind === "tool.succeeded").length, 4);
 const report = outcome.files.find(file => file.kind === "markdown");
 const app = outcome.files.find(file => file.kind === "web");
 assert.ok(report && app);
+assert.equal(outcome.canSaveWorkflow, true);
+const workflow = (await request(`/api/runs/${created.data.runId}/workflows`, { method: "POST" })).data;
+assert.deepEqual(workflow.spec, { groupBy: "配送区", column: "入账额", operation: "sum" });
+assert.equal((await request("/api/workflows")).data[0].id, workflow.id);
+assert.equal((await request(`/api/runs/${created.data.runId}/workflows`, { method: "POST" })).data.id, workflow.id);
 const reportFile = await request(`/api/files/${report.id}`);
 assert.match(reportFile.data.content, /20\.2/);
 await request(`/api/files/${app.id}`, { auth: false, status: 401 });
@@ -60,6 +68,8 @@ const ownerCookie = cookie;
 cookie = outsider.response.headers.get("set-cookie")?.split(";")[0];
 await request(`/api/threads/${thread}`, { status: 404 });
 await request(`/api/files/${app.id}`, { status: 404 });
+assert.deepEqual((await request("/api/workflows")).data, []);
+await request(`/api/files/${app.id}/quality`, { status: 404 });
 cookie = ownerCookie;
 
 const revise = await request(`/api/threads/${thread}/runs`, {
@@ -75,6 +85,53 @@ assert.match(revision.data.content.javascript, /rows\.sort/);
 const download = await request(`/api/files/${revised.files[0].id}?download=1`);
 assert.match(download.response.headers.get("content-disposition"), /^attachment/);
 assert.match(download.text, /Content-Security-Policy/);
+
+const style = await request(`/api/threads/${thread}/runs`, {
+  body: { text: "样式回归", requestId: crypto.randomUUID(), artifactFileId: revised.files[0].id }, status: 202,
+});
+await request(`/api/files/${app.id}/restore`, { method: "POST", status: 409 });
+const styled = (await complete(style.data.runId)).files[0];
+assert.equal(styled.artifactId, app.artifactId);
+assert.equal(styled.version, 3);
+const styledFile = await request(`/api/files/${styled.id}`);
+assert.equal(styledFile.data.content.html, revision.data.content.html);
+assert.equal(styledFile.data.content.javascript, revision.data.content.javascript);
+assert.match(styledFile.data.content.css, /navy/);
+const plan = { id: "dashboard", title: "验证筛选", steps: [{ type: "ready" }, { type: "text", target: "#total", value: "20.2" }] };
+const passed = { status: "passed", detail: "观察到预期内容。" };
+const observations = [passed, passed];
+await request(`/api/files/${revised.files[0].id}/quality`, { body: { plan, observations, mode: "replace" } });
+const hydrated = await request(`/api/files/${styled.id}/quality`);
+assert.deepEqual(hydrated.data.plan, plan);
+assert.equal(hydrated.data.report, null);
+await request(`/api/files/${styled.id}/quality`, { body: { plan, observations, mode: "verify" } });
+await request(`/api/files/${styled.id}/quality`, { body: { plan: { ...plan, title: "过时计划" }, observations, mode: "verify" }, status: 409 });
+const comparison = await request(`/api/files/${styled.id}/compare?base=${revised.files[0].id}`);
+assert.deepEqual(comparison.data.before.plan, comparison.data.after.plan);
+assert.deepEqual(comparison.data.fields.filter(field => field.before !== field.after).map(field => field.name), ["css"]);
+const [restored, duplicateRestore] = await Promise.all([0, 1].map(() =>
+  request(`/api/files/${app.id}/restore`, { method: "POST" })));
+assert.equal(restored.data.version, 4);
+assert.equal(restored.data.artifactId, app.artifactId);
+assert.equal(duplicateRestore.data.id, restored.data.id);
+assert.deepEqual((await request(`/api/files/${restored.data.id}`)).data.content, historical.data.content);
+assert.deepEqual((await request(`/api/files/${styled.id}`)).data.content, styledFile.data.content);
+assert.ok((await request(`/api/threads/${thread}`)).data.restoredFiles.some(file => file.id === restored.data.id));
+cookie = outsider.response.headers.get("set-cookie")?.split(";")[0];
+await request(`/api/files/${app.id}/restore`, { method: "POST", status: 404 });
+cookie = ownerCookie;
+
+const interrupted = await request(`/api/threads/${thread}/runs`, {
+  body: { text: "断流保留回归", requestId: crypto.randomUUID() }, status: 202,
+});
+const interruptedPath = `/api/runs/${interrupted.data.runId}`;
+await request(`${interruptedPath}/advance`, { body: { step: 0 } });
+await request(`${interruptedPath}/advance`, { body: { step: 1 }, status: 503 });
+const recovered = await request(`${interruptedPath}/advance`, { body: { step: 1 } });
+assert.equal(recovered.data.status, "succeeded");
+assert.match(recovered.data.reply, /模型未能生成最终说明/);
+assert.equal(recovered.data.files.length, 1);
+assert.ok(recovered.data.events.some(event => event.kind === "run.recovered"));
 
 const streamed = await request(`/api/threads/${thread}/runs`, {
   body: { text: "渲染测试", requestId: crypto.randomUUID() }, status: 202,
@@ -111,4 +168,15 @@ assert.ok(textEvents > 1);
 assert.equal(streamedText, snapshot.reply);
 const savedRun = await request(`/api/runs/${streamed.data.runId}`);
 assert.equal(savedRun.data.reply, snapshot.reply);
-console.log("通过：真实 Worker 与 D1 接口，重复提交、并发推进、刷新恢复、CSV、跨会话隔离、成果版本、下载及 SSE 持久化。模型使用本地测试适配器。");
+assert.equal(savedRun.data.startedAt, snapshot.startedAt);
+
+const replayForm = new FormData();
+replayForm.set("file", new File(["配送区,入账额\n西区,2\n东区,5\n"], "new-data.csv", { type: "text/csv" }));
+const replayData = await request(`/api/threads/${thread}/files`, { body: replayForm, status: 201 });
+const workflowRun = await request(`/api/threads/${thread}/runs`, {
+  body: { text: "换表复跑", workflowId: workflow.id, attachmentIds: [replayData.data.id], requestId: crypto.randomUUID() }, status: 202,
+});
+const workflowResult = await complete(workflowRun.data.runId);
+assert.match(workflowResult.reply, /\*\*7\*\*/);
+assert.deepEqual(workflowResult.files.map(file => file.kind).sort(), ["markdown", "web"]);
+console.log("通过：Worker 与 D1 接口、隔离、局部修改与恢复、验收计划继承、版本对比、CSV 换表复跑和 SSE 持久化。");

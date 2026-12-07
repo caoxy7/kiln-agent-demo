@@ -1,4 +1,4 @@
-import type { Model, ModelMessage, ToolCall } from "./contracts.ts";
+import { KilnError, type Model, type ModelMessage, type ToolCall } from "./contracts.ts";
 import type { analyzeCsv } from "./csv.ts";
 
 const response = (content: string): Extract<ModelMessage, { role: "assistant" }> => ({ role: "assistant", content });
@@ -7,6 +7,14 @@ const call = (name: string, args: object) => ({
   content: null,
   tool_calls: [{ id: crypto.randomUUID(), type: "function", function: { name, arguments: JSON.stringify(args) } }] satisfies ToolCall[],
 });
+
+const todoScript = `const form = document.querySelector('form');
+const input = document.querySelector('#todo-input');
+const list = document.querySelector('ul');
+const tasks = JSON.parse(localStorage.getItem('fixtureTasks') ?? '[]');
+function render(){ list.replaceChildren(...tasks.map(task => {const li = document.createElement('li'); li.textContent = task; return li;})); }
+form.addEventListener('submit', event => { event.preventDefault(); if(!input.value.trim()) return; tasks.push(input.value); localStorage.setItem('fixtureTasks', JSON.stringify(tasks)); input.value = ''; render(); });
+render();`;
 
 function dashboard(data: NonNullable<ReturnType<typeof analyzeCsv>>, artifactId?: string) {
   return call("write_artifact", {
@@ -45,8 +53,35 @@ const completeFixture: Model = async messages => {
     selectedAttachmentIds: string[];
     availableAttachments: { id: string; kind: string }[];
     existingArtifacts: { id: string; artifactId: string; kind: string }[];
+    selectedArtifact?: { id: string; artifactId: string };
   };
   const answers = messages.slice(lastUser + 1).filter(item => item.role === "tool");
+  if (input.userRequest === "验收待办夹具") {
+    if (answers.length) return response("已生成待办夹具。");
+    return call("write_artifact", { kind: "web", name: "待办验收夹具",
+      html: '<main><h1>待办</h1><form><input id="todo-input" required aria-label="待办"><button id="add" type="submit">添加</button></form><ul></ul></main>',
+      css: "body{background:#f4efe8;color:#16291f;font:16px system-ui}main{padding:18px}form{display:flex;gap:4px}",
+      javascript: "document.querySelector('form').addEventListener('submit', event => event.preventDefault());" });
+  }
+  if (input.userRequest === "验收修复夹具" && input.selectedArtifact) {
+    if (answers.length) return response("已修复待办新增并保存新版。");
+    return call("update_artifact", { artifactId: input.selectedArtifact.artifactId, javascript: todoScript });
+  }
+  if (input.userRequest === "验收网格夹具") {
+    if (answers.length) return response("已生成数字网格夹具。");
+    return call("write_artifact", { kind: "web", name: "数字网格验收夹具",
+      html: '<main><div id="board" tabindex="0"><output class="tile">8</output></div><button id="reset">重置</button></main>',
+      css: "body{background:#fff}#board{display:grid;grid-template:repeat(4,35px)/repeat(4,35px)}.tile{grid-area:1/1}",
+      javascript: "const board=document.querySelector('#board');const tile=document.querySelector('.tile');board.addEventListener('keydown', e=>{if(e.key==='ArrowRight')tile.style.gridColumn='2';if(e.key==='ArrowDown')tile.style.gridRow='2';e.preventDefault()});document.querySelector('#reset').onclick=()=>{tile.style.gridArea='1/1'};" });
+  }
+  if (input.userRequest === "样式回归" && input.selectedArtifact) {
+    if (!answers.length) return call("update_artifact", { artifactId: input.selectedArtifact.artifactId, css: "body{background:navy;color:cyan}" });
+    return response("已更新看板样式。");
+  }
+  if (input.userRequest === "断流保留回归") {
+    if (!answers.length) return call("write_artifact", { kind: "markdown", name: "已校验成果", text: "恢复后的内容" });
+    throw new KilnError("MODEL_STREAM_INTERRUPTED", "模型连接在回复完成前中断，请重试。", 502);
+  }
   const file = input.availableAttachments.find(item => item.kind === "csv");
   if (/营收|销售/.test(input.userRequest) && file) {
     const prior = /排序|降序/.test(input.userRequest) ? input.existingArtifacts.find(item => item.kind === "web") : undefined;

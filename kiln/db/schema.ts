@@ -65,3 +65,24 @@ export const events = sqliteTable("events", {
   kind: text().notNull(),
   message: text().notNull(),
 }, table => [primaryKey({ columns: [table.run_id, table.seq] })]);
+
+export const acceptancePlans = sqliteTable("acceptance_plans", {
+  artifact_id: text().primaryKey(),
+  plan: text().notNull(),
+});
+
+export const acceptanceReports = sqliteTable("acceptance_reports", {
+  file_id: text().primaryKey().references(() => files.id),
+  plan: text().notNull(),
+  observations: text().notNull(),
+  checked_at: integer().notNull(),
+});
+
+export const workflows = sqliteTable("workflows", {
+  id: text().primaryKey(),
+  session_id: text().notNull().references(() => sessions.id),
+  source_run_id: text().notNull().references(() => runs.id),
+  name: text().notNull(),
+  spec: text().notNull(),
+  created: integer().notNull(),
+}, table => [uniqueIndex("workflows_source").on(table.session_id, table.source_run_id)]);
